@@ -1,0 +1,230 @@
+name: Build APK
+on: [push]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup JDK
+      uses: actions/setup-java@v3
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+    - name: Create full app
+      run: |
+        mkdir -p app/src/main/java/com/ffdpi app/src/main/res/layout app/src/main/res/mipmap-hdpi app/src/main/res/values
+        cat > app/src/main/java/com/ffdpi/MainActivity.java << 'A'
+        package com.ffdpi;
+        import android.app.Activity;
+        import android.app.AppOpsManager;
+        import android.content.Context;
+        import android.content.Intent;
+        import android.content.SharedPreferences;
+        import android.content.pm.PackageManager;
+        import android.os.Bundle;
+        import android.provider.Settings;
+        import android.widget.*;
+        import dev.rikka.shizuku.Shizuku;
+        public class MainActivity extends Activity {
+            EditText dpiInput;
+            TextView statusText;
+            Button startBtn, saveBtn;
+            boolean isRunning = false;
+            @Override
+            protected void onCreate(Bundle savedInstanceState) {
+                super.onCreate(savedInstanceState);
+                setContentView(R.layout.activity_main);
+                dpiInput = findViewById(R.id.dpiInput);
+                statusText = findViewById(R.id.statusText);
+                startBtn = findViewById(R.id.startBtn);
+                saveBtn = findViewById(R.id.saveBtn);
+                SharedPreferences prefs = getSharedPreferences("ff_dpi", MODE_PRIVATE);
+                dpiInput.setText(String.valueOf(prefs.getInt("dpi_value", 480)));
+                if (!hasUsageStatsPermission()) {
+                    startActivity(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
+                }
+                checkShizuku();
+                saveBtn.setOnClickListener(v -> {
+                    String dpiStr = dpiInput.getText().toString().trim();
+                    if (!dpiStr.isEmpty()) {
+                        int dpi = Integer.parseInt(dpiStr);
+                        getSharedPreferences("ff_dpi", MODE_PRIVATE).edit().putInt("dpi_value", dpi).apply();
+                        Toast.makeText(this, "DPI set to: " + dpi, Toast.LENGTH_SHORT).show();
+                        statusText.setText("✅ DPI saved: " + dpi);
+                    }
+                });
+                startBtn.setOnClickListener(v -> {
+                    if (!isRunning) {
+                        startService(new Intent(this, MonitorService.class));
+                        isRunning = true;
+                        startBtn.setText("⏹️ STOP");
+                        statusText.setText("✅ Monitoring Free Fire...");
+                    } else {
+                        stopService(new Intent(this, MonitorService.class));
+                        isRunning = false;
+                        startBtn.setText("▶️ START");
+                        statusText.setText("⏹️ Stopped");
+                    }
+                });
+            }
+            void checkShizuku() {
+                try {
+                    if (Shizuku.pingBinder()) {
+                        if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                            statusText.setText("✅ Shizuku ready! Set DPI & Start");
+                        } else {
+                            statusText.setText("⚠️ Requesting permission...");
+                            Shizuku.requestPermission(1001);
+                        }
+                    } else {
+                        statusText.setText("❌ Shizuku not running!");
+                    }
+                } catch(Exception e) {
+                    statusText.setText("❌ Error: " + e.getMessage());
+                }
+            }
+            boolean hasUsageStatsPermission() {
+                AppOpsManager appOps = (AppOpsManager) getSystemService(Context.APP_OPS_SERVICE);
+                return appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, android.os.Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
+            }
+        }
+        A
+        cat > app/src/main/java/com/ffdpi/MonitorService.java << 'B'
+        package com.ffdpi;
+        import android.app.Service;
+        import android.app.usage.UsageStats;
+        import android.app.usage.UsageStatsManager;
+        import android.content.Intent;
+        import android.content.SharedPreferences;
+        import android.os.Handler;
+        import android.os.IBinder;
+        import android.os.Looper;
+        import java.util.List;
+        import dev.rikka.shizuku.Shizuku;
+        public class MonitorService extends Service {
+            Handler handler = new Handler(Looper.getMainLooper());
+            boolean isFFOpen = false;
+            int currentDPI = 480;
+            Runnable checker = new Runnable() {
+                public void run() {
+                    checkForegroundApp();
+                    handler.postDelayed(this, 1000);
+                }
+            };
+            public int onStartCommand(Intent intent, int flags, int startId) {
+                currentDPI = getSharedPreferences("ff_dpi", MODE_PRIVATE).getInt("dpi_value", 480);
+                handler.post(checker);
+                return START_STICKY;
+            }
+            void checkForegroundApp() {
+                try {
+                    UsageStatsManager usm = (UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
+                    long time = System.currentTimeMillis();
+                    List<UsageStats> stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, time - 10000, time);
+                    if (stats != null) {
+                        String topApp = "";
+                        long lastTime = 0;
+                        for (UsageStats s : stats) {
+                            if (s.getLastTimeUsed() > lastTime) {
+                                lastTime = s.getLastTimeUsed();
+                                topApp = s.getPackageName();
+                            }
+                        }
+                        if (topApp.equals("com.dts.freefireth") && !isFFOpen) {
+                            isFFOpen = true;
+                            runCommand("wm density " + currentDPI);
+                        } else if (!topApp.equals("com.dts.freefireth") && isFFOpen) {
+                            isFFOpen = false;
+                            runCommand("wm density reset");
+                        }
+                    }
+                } catch(Exception e) {}
+            }
+            void runCommand(String cmd) {
+                new Thread(() -> {
+                    try {
+                        Process p = Shizuku.newProcess(new String[]{"sh", "-c", cmd}, null, null);
+                        p.waitFor();
+                    } catch(Exception e) {}
+                }).start();
+            }
+            public void onDestroy() {
+                super.onDestroy();
+                handler.removeCallbacks(checker);
+                runCommand("wm density reset");
+            }
+            public IBinder onBind(Intent intent) { return null; }
+        }
+        B
+        cat > app/src/main/res/layout/activity_main.xml << 'C'
+        <?xml version="1.0" encoding="utf-8"?>
+        <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+            android:layout_width="match_parent" android:layout_height="match_parent"
+            android:orientation="vertical" android:padding="20dp" android:gravity="center_horizontal">
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="🎮 Free Fire DPI Module" android:textSize="26sp" android:textStyle="bold"
+                android:layout_marginBottom="30dp"/>
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Apni Marzi ki DPI set karo:" android:textSize="16sp" android:layout_marginBottom="10dp"/>
+            <EditText android:id="@+id/dpiInput" android:layout_width="match_parent"
+                android:layout_height="55dp" android:hint="Enter DPI (e.g., 480)" android:inputType="number"
+                android:textSize="18sp" android:gravity="center" android:layout_marginBottom="10dp"/>
+            <Button android:id="@+id/saveBtn" android:layout_width="match_parent"
+                android:layout_height="50dp" android:text="💾 SAVE DPI" android:backgroundTint="#2196F3"
+                android:layout_marginBottom="20dp"/>
+            <Button android:id="@+id/startBtn" android:layout_width="match_parent"
+                android:layout_height="55dp" android:text="▶️ START MODULE" android:textStyle="bold"
+                android:backgroundTint="#4CAF50" android:layout_marginBottom="20dp"/>
+            <TextView android:id="@+id/statusText" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:text="Checking..." android:gravity="center"
+                android:padding="15dp" android:background="#f0f0f0"/>
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="⚡ Free Fire open hote hi DPI change\n⚡ Band hote hi DPI reset"
+                android:gravity="center" android:layout_marginTop="20dp" android:textSize="12sp" android:textColor="#888"/>
+        </LinearLayout>
+        C
+        echo 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' | base64 -d > app/src/main/res/mipmap-hdpi/ic_launcher.png
+        cat > app/src/main/res/values/strings.xml << 'D'
+        <resources><string name="app_name">FF DPI Module</string></resources>
+        D
+        cat > app/src/main/AndroidManifest.xml << 'E'
+        <?xml version="1.0" encoding="utf-8"?>
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+            <uses-permission android:name="moe.shizuku.manager.permission.API_V23"/>
+            <application android:icon="@mipmap/ic_launcher" android:label="FF DPI Module">
+                <activity android:name=".MainActivity" android:exported="true">
+                    <intent-filter>
+                        <action android:name="android.intent.action.MAIN"/>
+                        <category android:name="android.intent.category.LAUNCHER"/>
+                    </intent-filter>
+                </activity>
+                <service android:name=".MonitorService" android:exported="true"/>
+            </application>
+        </manifest>
+        E
+        cat > app/build.gradle << 'F'
+        plugins { id('com.android.application') }
+        android { namespace 'com.ffdpi'; compileSdk 34
+            defaultConfig { applicationId 'com.ffdpi'; minSdk 21; targetSdk 34; versionCode 1; versionName '1.0' }
+        }
+        dependencies { implementation 'androidx.appcompat:appcompat:1.6.1'; implementation 'dev.rikka.shizuku:api:13.1.5' }
+        F
+        echo 'buildscript { repositories { google(); mavenCentral() } dependencies { classpath "com.android.tools.build:gradle:8.1.0" } }' > build.gradle
+        echo 'rootProject.name = "FFDPI"' > settings.gradle
+        echo 'include ":app"' >> settings.gradle
+        echo 'android.useAndroidX=true' > gradle.properties
+    - name: Setup Gradle
+      run: |
+        mkdir -p gradle/wrapper
+        echo 'distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\://services.gradle.org/distributions/gradle-8.0-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists' > gradle/wrapper/gradle-wrapper.properties
+        curl -L -o gradle/wrapper/gradle-wrapper.jar https://raw.githubusercontent.com/gradle/gradle/v8.0.0/gradle/wrapper/gradle-wrapper.jar
+        echo '#!/bin/sh\nexec java -classpath "gradle/wrapper/gradle-wrapper.jar" org.gradle.wrapper.GradleWrapperMain "$@"' > gradlew
+        chmod +x gradlew
+    - name: Build APK
+      run: ./gradlew assembleDebug --no-daemon
+    - name: Upload APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: FF-DPI-Module
+        path: app/build/outputs/apk/debug/*.apk
